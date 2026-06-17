@@ -309,6 +309,8 @@ include = ["edsnlp*"]
 
 [project.entry-points."spacy_misc"]
 "eds.span_context_getter" = "edsnlp.utils.span_getters:make_span_context_getter"
+"eds.single_label_head" = "edsnlp.pipes.trainable.doc_classifier.heads:SingleLabelHead"
+"eds.multi_label_head" = "edsnlp.pipes.trainable.doc_classifier.heads:MultiLabelHead"
 
 [project.entry-points."spacy_languages"]
 "eds" = "edsnlp.language:EDSLanguage"

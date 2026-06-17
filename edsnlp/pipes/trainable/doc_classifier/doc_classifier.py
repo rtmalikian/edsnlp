@@ -1,17 +1,30 @@
 import os
 import pickle
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Union
+from pathlib import Path
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
-import pandas as pd
 import torch
 import torch.nn as nn
 from spacy.tokens import Doc
-from typing_extensions import Literal, NotRequired, TypedDict
+from typing_extensions import NotRequired, TypedDict
 
-import edsnlp
 from edsnlp.core.pipeline import PipelineProtocol
 from edsnlp.core.torch_component import BatchInput, TorchComponent
 from edsnlp.pipes.base import BaseComponent
+from edsnlp.pipes.trainable.doc_classifier.heads import (  # noqa: F401
+    ClassificationHead,
+    FocalLoss,
+)
 from edsnlp.pipes.trainable.embeddings.typing import (
     WordContextualizerComponent,
     WordEmbeddingComponent,
@@ -29,55 +42,9 @@ DocClassifierBatchOutput = TypedDict(
     "DocClassifierBatchOutput",
     {
         "loss": Optional[torch.Tensor],
-        "labels": Optional[Dict[str, torch.Tensor]],
+        "logits": Optional[Dict[str, torch.Tensor]],
     },
 )
-
-
-@edsnlp.registry.misc.register("focal_loss")
-class FocalLoss(nn.Module):
-    """
-    Focal Loss implementation for multi-class classification.
-
-    Parameters
-    ----------
-    alpha : torch.Tensor or float, optional
-        Class weights. If None, no weighting is applied
-    gamma : float, default=2.0
-        Focusing parameter. Higher values give more weight to hard examples
-    reduction : str, default='mean'
-        Specifies the reduction to apply to the output: 'none' | 'mean' | 'sum'
-    """
-
-    def __init__(
-        self,
-        alpha: Optional[Union[torch.Tensor, float]] = None,
-        gamma: float = 2.0,
-        reduction: str = "mean",
-    ):
-        super().__init__()
-        self.alpha = alpha
-        self.gamma = gamma
-        self.reduction = reduction
-
-    def forward(self, inputs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        """
-        Forward pass
-        """
-        ce_loss = torch.nn.functional.cross_entropy(
-            inputs, targets, weight=self.alpha, reduction="none"
-        )
-
-        pt = torch.exp(-ce_loss)
-
-        focal_loss = (1 - pt) ** self.gamma * ce_loss
-
-        if self.reduction == "mean":
-            return focal_loss.mean()
-        elif self.reduction == "sum":
-            return focal_loss.sum()
-        else:
-            return focal_loss
 
 
 class TrainableDocClassifier(
@@ -85,120 +52,68 @@ class TrainableDocClassifier(
     BaseComponent,
 ):
     """
-    The `eds.doc_classifier` component is a trainable document-level classifier.
-    In this context, document classification consists in predicting one or more
-    categorical labels at the **document level** (e.g. diagnosis code, discharge
-    status, or any metadata derived from the whole document).
-
-    Unlike span classification, where predictions are attached to spans, the
-    document classifier attaches predictions to the `Doc` object itself.
+    The `eds.doc_classifier` component is a trainable, multi-head document-level
+    classifier. It predicts one or more document-level attributes (e.g. the
+    principal diagnosis, the set of associated diagnoses, a mode of care...) from
+    a single pooled document embedding.
 
     Architecture
     ------------
-    The model performs multi-head document classification by:
+    The component is a thin orchestrator:
 
-    1. Calling a word/document embedding component `eds.doc_pooler`
-       to compute a pooled embedding for the document.
-    2. Feeding the pooled embedding into one or more classification heads.
-       Each head is defined by a linear layer (optionally preceded by a
-       head-specific hidden layer with activation, dropout, and layer norm).
-    3. Computing independent logits for each head.
-    4. Training with a per-head loss (CrossEntropy or Focal), optionally using
-       class weights to handle imbalance.
-    5. Aggregating head losses into a single training loss (simple average).
-    6. During inference, assigning the predicted label for each head to
-       `doc._.labels[head_name]`.
+    1. It calls a document embedding component (`eds.doc_pooler`) to compute one
+       pooled embedding per document.
+    2. It feeds that shared embedding into a set of independent classification
+       **heads**. Each head (see `edsnlp.pipes.trainable.doc_classifier.heads`)
+       owns its own MLP, label set, loss and decoding logic — single-label
+       (`eds.single_label_head`) or multi-label (`eds.multi_label_head`).
+    3. At training time it aggregates the per-head losses into a single
+       loss, weighted by each head's ``loss_weight``.
+    4. At inference it decodes each head and stores the prediction in
+       ``doc._.<head_name>``. A multi-label head may use a companion *count*
+       head to pick the number of labels (top-k) instead of a fixed threshold.
 
-    Each classification head is independent, so different tasks (e.g.
-    predicting ICD-10 category vs. mortality flag) can be trained jointly
-    on the same pooled embeddings.
+    Each head is keyed by the name of the `Doc._` attribute it reads/writes.
 
     Examples
     --------
-    To create a document classifier component:
-
     ```python
     import edsnlp, edsnlp.pipes as eds
+    from edsnlp.pipes.trainable.doc_classifier.heads import (
+        SingleLabelHead,
+        MultiLabelHead,
+    )
+
+    transformer = eds.transformer(model="almanach/camembertv2-base", window=256)
+    embedding = eds.doc_pooler(pooling_mode="attention", embedding=transformer)
+    heads = {
+        "dp": SingleLabelHead(labels="dp_labels.pkl", loss="ce"),
+        "das": MultiLabelHead(
+            labels="das_labels.pkl",
+            loss="bce",
+            selection="topk",
+            count_head="das_count",
+        ),
+        "das_count": SingleLabelHead(labels="count_labels.pkl", loss="ce"),
+    }
 
     nlp = edsnlp.blank("eds")
     nlp.add_pipe(
-        eds.doc_classifier(
-            label_attr=["icd10", "mortality"],
-            labels={
-                "icd10": "data/path_to_label_list_icd10.pkl",
-                "mortality": "data/path_to_label_list_mortality.pkl",
-            },
-            num_classes={
-                "icd10": 1000,
-                "mortality": 2,
-            },
-            class_weights={
-                "icd10": "data/path_to_class_weights_icd10.pkl",
-                "mortality": "data/path_to_class_weights_mortality.pkl",
-            },
-            embedding=eds.doc_pooler(
-                pooling_mode="attention",
-                embedding=eds.transformer(
-                    model="almanach/camembertav2-base",
-                    window=256,
-                    stride=128,
-                ),
-            ),
-            hidden_size=1024,
-            activation_mode="relu",
-            dropout_rate={
-                "icd10": 0.05,
-                "mortality": 0.2,
-            },
-            layer_norm=True,
-            loss="ce",
-        ),
+        eds.doc_classifier(embedding=embedding, heads=heads),
         name="doc_classifier",
     )
-    ```
-
-    After training, predictions are stored in the `Doc` object:
-
-    ```python
-    doc = nlp("Patient was admitted with pneumonia and discharged alive.")
-    print(doc._.icd10, doc._.mortality)
-    # J18 alive
     ```
 
     Parameters
     ----------
     nlp : Optional[PipelineProtocol]
-        The spaCy/edsnlp pipeline the component belongs to.
+        The pipeline the component belongs to.
     name : str, default="doc_classifier"
         Component name.
     embedding : WordEmbeddingComponent or WordContextualizerComponent
-        Embedding component (e.g. transformer + pooling).
-        Must expose an `output_size` attribute.
-    label_attr : List[str]
-        List of head names. Each head corresponds to a document-level attribute
-        (e.g. `["icd10", "mortality"]`).
-    num_classes : dict of str -> int, optional
-        Number of classes for each head. If not provided, inferred from labels.
-    label2id : dict of str -> dict[str,int], optional
-        Per-head mapping from label string to integer ID.
-    id2label : dict of str -> dict[int,str], optional
-        Reverse mapping (ID -> label string).
-    loss : {"ce", "focal"} or dict[str, {"ce","focal"}], default="ce"
-        Loss type, either shared or per-head.
-    labels : dict of str -> str (path), optional
-        Paths to pickle files containing label sets for each head.
-    class_weights : dict of str -> str (path), optional
-        Paths to pickle files containing class frequency dicts
-        (converted into class weights).
-    hidden_size : int or dict[str,int], optional
-        Hidden layer size (before classifier), shared or per-head.
-        If None, no hidden layer is used.
-    activation_mode : {"relu","gelu","silu"} or dict[str,str], default="relu"
-        Activation function for hidden layers, shared or per-head.
-    dropout_rate : float or dict[str,float], default=0.0
-        Dropout rate after activation, shared or per-head.
-    layer_norm : bool or dict[str,bool], default=False
-        Whether to apply layer normalization in hidden layers, shared or per-head.
+        Document embedding component. Must expose an ``output_size`` attribute.
+    heads : Dict[str, ClassificationHead]
+        Mapping from head name (the `Doc._` attribute) to a classification head.
     """
 
     def __init__(
@@ -207,70 +122,18 @@ class TrainableDocClassifier(
         name: str = "doc_classifier",
         *,
         embedding: Union[WordEmbeddingComponent, WordContextualizerComponent],
-        label_attr: List[str],
-        num_classes: Optional[Dict[str, int]] = None,
-        label2id: Optional[Dict[str, Dict[str, int]]] = None,
-        id2label: Optional[Dict[str, Dict[int, str]]] = None,
-        loss: Union[Literal["ce", "focal"], Dict[str, Literal["ce", "focal"]]] = "ce",
-        labels: Optional[Dict[str, str]] = None,
-        class_weights: Optional[Dict[str, str]] = None,
-        hidden_size: Optional[Union[int, Dict[str, int]]] = None,
-        activation_mode: Union[
-            Literal["relu", "gelu", "silu"], Dict[str, Literal["relu", "gelu", "silu"]]
-        ] = "relu",
-        dropout_rate: Optional[Union[float, Dict[str, float]]] = 0.0,
-        layer_norm: Optional[Union[bool, Dict[str, bool]]] = False,
+        heads: Dict[str, ClassificationHead],
     ):
-        if not isinstance(label_attr, list) or len(label_attr) == 0:
-            raise ValueError("label_attr must be a non-empty list of strings")
+        if not heads:
+            raise ValueError("`heads` must be a non-empty mapping of head name -> head")
 
-        self.label_attr: List[str] = label_attr
-        self.head_names = label_attr
-
-        self.num_classes = num_classes or {}
-        self.label2id = label2id or {head: {} for head in self.head_names}
-        self.id2label = id2label or {head: {} for head in self.head_names}
-
-        self.labels_from_pickle = {}
-        if labels:
-            for head_name, labels_path in labels.items():
-                if head_name in self.head_names:
-                    head_labels = pd.read_pickle(labels_path)
-                    self.labels_from_pickle[head_name] = head_labels
-                    self.num_classes[head_name] = len(head_labels)
-
-        self.class_weights = {}
-        if class_weights:
-            for head_name, weights_path in class_weights.items():
-                if head_name in self.head_names:
-                    self.class_weights[head_name] = pd.read_pickle(weights_path)
-
-        if isinstance(loss, str):
-            self.loss_config = {head: loss for head in self.head_names}
-        else:
-            self.loss_config = loss
-
-        if isinstance(hidden_size, (int, type(None))):
-            self.hidden_size_config = {head: hidden_size for head in self.head_names}
-        else:
-            self.hidden_size_config = hidden_size
-
-        if isinstance(activation_mode, str):
-            self.activation_mode_config = {
-                head: activation_mode for head in self.head_names
-            }
-        else:
-            self.activation_mode_config = activation_mode
-
-        if isinstance(dropout_rate, (float, type(None))):
-            self.dropout_rate_config = {head: dropout_rate for head in self.head_names}
-        else:
-            self.dropout_rate_config = dropout_rate
-
-        if isinstance(layer_norm, bool):
-            self.layer_norm_config = {head: layer_norm for head in self.head_names}
-        else:
-            self.layer_norm_config = layer_norm
+        # Plain (non-Module) attributes must be set before `super().__init__`,
+        # which calls `set_extensions()`. Module attributes (embedding, heads)
+        # can only be assigned after `nn.Module.__init__` has run.
+        self.head_names: List[str] = list(heads)
+        self._multilabel_names: List[str] = [
+            name for name, head in heads.items() if getattr(head, "multilabel", False)
+        ]
 
         super().__init__(nlp, name)
         self.embedding = embedding
@@ -281,239 +144,98 @@ class TrainableDocClassifier(
             )
         self.embedding_size = self.embedding.output_size
 
-        if any(head in self.num_classes for head in self.head_names):
-            self.build_classifiers()
+        self.heads = nn.ModuleDict(heads)
 
-    def build_classifiers(self):
-        """
-        Build classification heads for each task.
+        # Build heads whose labels are already known (e.g. loaded from a pickle).
+        # Heads without labels yet are built later in `post_init` after scanning
+        # the gold data.
+        for head in self.heads.values():
+            if head.num_classes is not None and not head.built:
+                head.build(self.embedding_size)
 
-        For every head in `self.head_names`, creates:
-        - An optional hidden layer (`Linear + activation + dropout [+ layer norm]`).
-        - A final linear classifier projecting to `num_classes[head_name]`.
-
-        All heads are stored in `nn.ModuleDict`s for modularity.
-        """
-        self.classifiers = nn.ModuleDict()
-        self.hidden_layers = nn.ModuleDict()
-        self.activations = nn.ModuleDict()
-        self.norms = nn.ModuleDict()
-        self.dropouts = nn.ModuleDict()
-
-        for head_name in self.head_names:
-            if head_name in self.num_classes:
-                hidden_size = self.hidden_size_config.get(head_name)
-
-                if hidden_size:
-                    self.hidden_layers[head_name] = torch.nn.Linear(
-                        self.embedding_size, hidden_size
-                    )
-
-                    activation_mode = self.activation_mode_config.get(head_name, "relu")
-                    self.activations[head_name] = {
-                        "relu": nn.ReLU(),
-                        "gelu": nn.GELU(),
-                        "silu": nn.SiLU(),
-                    }[activation_mode]
-
-                    if self.layer_norm_config.get(head_name, False):
-                        self.norms[head_name] = nn.LayerNorm(hidden_size)
-
-                    dropout_rate = self.dropout_rate_config.get(head_name, 0.0)
-                    self.dropouts[head_name] = nn.Dropout(dropout_rate)
-
-                    classifier_input_size = hidden_size
-                else:
-                    classifier_input_size = self.embedding_size
-
-                self.classifiers[head_name] = torch.nn.Linear(
-                    classifier_input_size, self.num_classes[head_name]
-                )
-
-    def _compute_class_weights(
-        self, freq_dict: Dict[str, int], label2id: Dict[str, int]
-    ) -> torch.Tensor:
-        """
-        Compute class weights from a frequency dictionary.
-
-        Parameters
-        ----------
-        freq_dict : dict[str, int]
-            Mapping from label string to its frequency.
-        label2id : dict[str, int]
-            Mapping from label string to class index.
-
-        Returns
-        -------
-        torch.Tensor
-            A weight vector aligned with label indices, where each weight is
-            proportional to the inverse of the label frequency.
-        """
-        total_samples = sum(freq_dict.values())
-        weights = torch.zeros(len(label2id))
-
-        for label, freq in freq_dict.items():
-            if label in label2id:
-                weight = total_samples / (len(label2id) * freq)
-                weights[label2id[label]] = weight
-
-        return weights
-
+    # ------------------------------------------------------------ extensions
     def set_extensions(self) -> None:
         """
-        Register custom spaCy extensions for storing predictions.
+        Register the ``Doc._`` extensions used to store predictions.
 
-        For each head in `self.head_names`, adds an attribute
-        `doc._.<head_name>` if it does not already exist.
+        One extension per head (named after the head) is created, plus, for each
+        multi-label head, a secondary ``<head>_alt`` extension holding the
+        prediction obtained with the alternative selection strategy (used to
+        compare ``threshold`` vs ``topk`` decoding offline).
         """
         super().set_extensions()
         for head_name in self.head_names:
             if not Doc.has_extension(head_name):
-                Doc.set_extension(head_name, default={})
+                Doc.set_extension(head_name, default=None)
+        # Secondary extension to compare the alternative DAS selection strategy.
+        for head_name in getattr(self, "_multilabel_names", []):
+            alt = f"{head_name}_alt"
+            if not Doc.has_extension(alt):
+                Doc.set_extension(alt, default=None)
 
-    def post_init(self, gold_data: Iterable[Doc], exclude: Set[str]):
+    # ------------------------------------------------------------- post_init
+    def post_init(self, gold_data: Iterable[Doc], exclude: Set[str]) -> None:
         """
-        Finalize initialization after gold data is available.
+        Finalize the heads once gold data is available.
 
-        - Builds label mappings (`label2id`, `id2label`) for each head if missing.
-        - Infers label sets from pickle files or scans gold data.
-        - Builds classifiers once `num_classes` are known.
-        - Initializes loss functions per head (CrossEntropy or Focal).
+        For every head whose label set is still unknown (i.e. no label list was
+        provided at construction), the labels are inferred by scanning
+        ``gold_data``. Each head is then built (hidden block, classifier and
+        loss) against the embedding output size.
 
         Parameters
         ----------
         gold_data : Iterable[Doc]
-            Training documents containing gold labels.
-        exclude : set
-            Components to exclude from initialization.
+            Training documents carrying gold labels in ``doc._.<head_name>``.
+        exclude : Set[str]
+            Set of already-initialized component ids, used to avoid
+            re-initializing shared sub-components.
         """
-        for head_name in self.head_names:
-            if not self.label2id[head_name]:
-                if head_name in self.labels_from_pickle:
-                    labels = self.labels_from_pickle[head_name]
-                else:
-                    labels = set()
-                    for doc in gold_data:
-                        label = getattr(doc._, head_name, None)
-                        if isinstance(label, str):
-                            labels.add(label)
-
-                if labels:
-                    self.label2id[head_name] = {
-                        label: i for i, label in enumerate(labels)
-                    }
-                    self.id2label[head_name] = {
-                        i: label for i, label in enumerate(labels)
-                    }
-                    self.num_classes[head_name] = len(labels)
-                    print(f"Head '{head_name}': {self.num_classes[head_name]} classes")
-
-        self.build_classifiers()
-
-        self.loss_fns = {}
-        for head_name in self.head_names:
-            weight_tensor = None
-            if head_name in self.class_weights:
-                weight_tensor = self._compute_class_weights(
-                    self.class_weights[head_name], self.label2id[head_name]
-                )
-                print(f"Head '{head_name}' - Using class weights: {weight_tensor}")
-
-            loss_type = self.loss_config.get(head_name, "ce")
-            if loss_type == "ce":
-                self.loss_fns[head_name] = torch.nn.CrossEntropyLoss(
-                    weight=weight_tensor
-                )
-            elif loss_type == "focal":
-                self.loss_fns[head_name] = FocalLoss(
-                    alpha=weight_tensor, gamma=2.0, reduction="mean"
-                )
-            else:
-                raise ValueError(f"Unknown loss for head '{head_name}': {loss_type}")
-
-        print("Loss functions initialized")
+        gold_data = list(gold_data) if not isinstance(gold_data, list) else gold_data
+        for head_name, head in self.heads.items():
+            if head.num_classes is None:
+                head.set_labels_from_gold(gold_data, head_name)
+                if head.num_classes is not None:
+                    print(f"Head '{head_name}': {head.num_classes} classes")
+            if not head.built:
+                head.build(self.embedding_size)
+        print("Document classifier heads initialized")
         super().post_init(gold_data, exclude=exclude)
 
+    # ------------------------------------------------------------ preprocess
     def preprocess(self, doc: Doc) -> Dict[str, Any]:
-        """
-        Preprocess a single document for inference.
-
-        Parameters
-        ----------
-        doc : Doc
-            Input spaCy/edsnlp `Doc`.
-
-        Returns
-        -------
-        dict
-            Dictionary containing the pooled embedding of the document.
-        """
+        """Preprocess a document for inference (embedding inputs only)."""
         return {"embedding": self.embedding.preprocess(doc)}
 
     def preprocess_supervised(self, doc: Doc) -> Dict[str, Any]:
         """
-        Preprocess a single document for training.
+        Preprocess a document for training.
 
-        Adds gold labels for each head to the embedding dict, mapping labels
-        to integer indices when possible.
-
-        Parameters
-        ----------
-        doc : Doc
-            Input document with gold labels stored in `doc._.<head_name>`.
-
-        Returns
-        -------
-        dict
-            Dictionary with:
-            - `"embedding"` : document embedding
-            - `"targets_<head>"` : gold target tensor for each head
+        Adds one target tensor per head under the key ``targets_<head_name>``.
+        Heads whose gold attribute is missing (``None``) are skipped, so a
+        document only supervises the heads it actually has labels for (e.g.
+        synthetic data labelled with the principal diagnosis only).
         """
         preps = self.preprocess(doc)
         targets = {}
-
-        for head_name in self.head_names:
-            label = getattr(doc._, head_name, None)
-            if label is None:
-                raise ValueError(
-                    f"Document does not have a gold label in 'doc._.{head_name}'"
-                )
-
-            if isinstance(label, str) and head_name in self.label2id:
-                if label not in self.label2id[head_name]:
-                    raise ValueError(
-                        f"Label '{label}' not in label2id for head '{head_name}'."
-                    )
-                label = self.label2id[head_name][label]
-
-            targets[head_name] = torch.tensor(label, dtype=torch.long)
-        return {
-            **preps,
-            **{
-                f"targets_{head_name}": targets[head_name]
-                for head_name in self.head_names
-            },
-        }
+        for head_name, head in self.heads.items():
+            target = head.build_target(doc, head_name)
+            if target is not None:
+                targets[f"targets_{head_name}"] = target
+        return {**preps, **targets}
 
     def collate(self, batch: Dict[str, Sequence[Any]]) -> DocClassifierBatchInput:
         """
         Collate a batch of preprocessed documents.
 
-        Combines embeddings and per-head target tensors into a single batch.
-
-        Parameters
-        ----------
-        batch : dict
-            A list of per-document dicts returned by `preprocess_supervised`.
-
-        Returns
-        -------
-        DocClassifierBatchInput
-            Batched embeddings and optional targets.
+        Stacks the embedding inputs and, when present, the per-head target
+        tensors. A head's targets are only collated if every document in the
+        batch produced one (true per data stream, since a stream supervises a
+        fixed set of heads).
         """
-        embeddings = self.embedding.collate(batch["embedding"])
-        batch_input: DocClassifierBatchInput = {"embedding": embeddings}
-
+        batch_input: DocClassifierBatchInput = {
+            "embedding": self.embedding.collate(batch["embedding"])
+        }
         collated_targets = {}
         for head_name in self.head_names:
             key = f"targets_{head_name}"
@@ -521,159 +243,173 @@ class TrainableDocClassifier(
                 collated_targets[head_name] = torch.stack(batch[key])
         if collated_targets:
             batch_input["targets"] = collated_targets
-
         return batch_input
 
+    # --------------------------------------------------------------- forward
     def forward(self, batch: DocClassifierBatchInput) -> DocClassifierBatchOutput:
         """
-        Forward pass through the model.
+        Run the shared embedding and every head.
 
-        - Computes shared embeddings.
-        - Applies each classification head independently.
-        - Computes per-head losses (if targets provided) and averages them.
-        - Otherwise, returns predicted class indices for each head.
+        In training mode (targets present) it returns the aggregated loss, a
+        ``loss_weight``-weighted mean over the heads that have targets. In
+        inference mode it returns the raw per-head logits, which
+        :meth:`postprocess` decodes (raw logits are kept so multi-label heads
+        can use a companion count head for top-k selection).
 
         Parameters
         ----------
         batch : DocClassifierBatchInput
-            Batched embeddings and optional targets.
+            Batched embedding inputs and, optionally, per-head targets.
 
         Returns
         -------
         DocClassifierBatchOutput
-            Dict with `"loss"` (training mode) or `"labels"` (inference mode).
+            ``{"loss": tensor, "logits": None}`` in training mode, or
+            ``{"loss": None, "logits": {head: tensor}}`` in inference mode.
         """
-        pooled = self.embedding(batch["embedding"])
-        shared_embeddings = pooled["embeddings"]
+        shared = self.embedding(batch["embedding"])["embeddings"]
 
-        head_logits = {}
-        for head_name in self.head_names:
-            if head_name in self.classifiers:
-                x = shared_embeddings
-
-                if head_name in self.hidden_layers:
-                    x = self.hidden_layers[head_name](x)
-                    x = self.activations[head_name](x)
-                    if head_name in self.norms:
-                        x = self.norms[head_name](x)
-                    x = self.dropouts[head_name](x)
-
-                head_logits[head_name] = self.classifiers[head_name](x)
-
-        output: DocClassifierBatchOutput = {}
+        head_logits = {
+            head_name: head(shared) for head_name, head in self.heads.items()
+        }
 
         if "targets" in batch:
-            head_losses = []
-            for head_name in self.head_names:
-                if head_name in head_logits and head_name in batch["targets"]:
-                    logits = head_logits[head_name]
-                    targets = batch["targets"][head_name].to(logits.device)
+            total_loss = None
+            total_weight = 0.0
+            for head_name, head in self.heads.items():
+                if head_name not in batch["targets"]:
+                    continue
+                logits = head_logits[head_name]
+                target = batch["targets"][head_name]
+                head_loss = head.loss_weight * head.compute_loss(logits, target)
+                total_loss = head_loss if total_loss is None else total_loss + head_loss
+                total_weight += head.loss_weight
+            if total_loss is not None and total_weight > 0:
+                total_loss = total_loss / total_weight
+            return {"loss": total_loss, "logits": None}
 
-                    loss_fn = self.loss_fns[head_name]
-                    if hasattr(loss_fn, "weight") and loss_fn.weight is not None:
-                        loss_fn.weight = loss_fn.weight.to(logits.device)
+        return {"loss": None, "logits": head_logits}
 
-                    head_loss = loss_fn(logits, targets)
-                    head_losses.append(head_loss)
-
-            output["loss"] = torch.stack(head_losses).mean() if head_losses else None
-            output["labels"] = None
-        else:
-            head_predictions = {
-                head_name: torch.argmax(logits, dim=-1)
-                for head_name, logits in head_logits.items()
-            }
-            output["loss"] = None
-            output["labels"] = head_predictions
-
-        return output
-
-    def postprocess(self, docs, results, input):
+    # ----------------------------------------------------------- postprocess
+    def postprocess(
+        self,
+        docs: Sequence[Doc],
+        results: DocClassifierBatchOutput,
+        input: DocClassifierBatchInput,
+    ) -> Sequence[Doc]:
         """
-        Attach predictions to documents after inference.
+        Decode the per-head logits and store predictions on the documents.
 
-        For each head, predicted labels are mapped back to strings using
-        `id2label` and stored in `doc._.<head_name>`.
+        Single-label heads are decoded independently (``argmax``). Multi-label
+        heads are decoded afterwards because they may consume a companion count
+        head's prediction as the number of labels ``k`` for top-k selection. The
+        chosen prediction is written to ``doc._.<head_name>``; for multi-label
+        heads the alternative selection strategy is also written to
+        ``doc._.<head_name>_alt`` for offline comparison.
 
         Parameters
         ----------
-        docs : list[Doc]
-            Documents processed by the pipeline.
-        results : dict
-            Output of the forward pass (`"labels"`).
-        input : dict
-            Input batch (unused).
+        docs : Sequence[Doc]
+            The documents processed in this batch.
+        results : DocClassifierBatchOutput
+            The forward output holding the per-head ``logits``.
+        input : DocClassifierBatchInput
+            The collated batch (unused, kept for interface compatibility).
 
         Returns
         -------
-        list[Doc]
-            The same documents with predictions stored in extensions.
+        Sequence[Doc]
+            The same documents with predictions stored in their extensions.
         """
-        labels_dict = results["labels"]
-        if labels_dict is None:
+        logits = results.get("logits")
+        if logits is None:
             return docs
 
-        for head_name, labels in labels_dict.items():
-            if isinstance(labels, torch.Tensor):
-                labels = labels.tolist()
+        logits = {name: t.detach().cpu() for name, t in logits.items()}
 
-            for doc, label in zip(docs, labels):
-                if head_name in self.id2label and isinstance(label, int):
-                    label = self.id2label[head_name].get(label, label)
-                setattr(doc._, head_name, label)
+        # Single-label heads (incl. count heads) decode independently.
+        decoded: Dict[str, List] = {}
+        counts: Dict[str, List[int]] = {}
+        for head_name, head in self.heads.items():
+            if not getattr(head, "multilabel", False):
+                decoded[head_name] = head.decode(logits[head_name])
+                counts[head_name] = [
+                    int(v) if isinstance(v, (int, float)) or str(v).isdigit() else 0
+                    for v in decoded[head_name]
+                ]
+
+        # Multi-label heads may depend on a companion count head.
+        for head_name, head in self.heads.items():
+            if getattr(head, "multilabel", False):
+                k = counts.get(head.count_head) if head.count_head else None
+                decoded[head_name] = head.decode(logits[head_name], counts=k)
+                # Store the alternative strategy for offline comparison.
+                alt = head.decode_alt(logits[head_name], counts=k)
+                for doc, value in zip(docs, alt):
+                    setattr(doc._, f"{head_name}_alt", value)
+
+        for head_name, values in decoded.items():
+            for doc, value in zip(docs, values):
+                setattr(doc._, head_name, value)
 
         return docs
 
-    def to_disk(self, path, *, exclude=set()):
+    # ----------------------------------------------------------- persistence
+    def to_disk(self, path: Path, *, exclude: Set[str] = set()) -> Optional[Dict]:
         """
-        Save the classifier state to disk.
+        Save the component to disk.
 
-        Stores:
-        - Label attributes and mappings
-        - Per-head configuration (loss, hidden size, dropout, etc.)
+        Writes the per-head non-tensor state (label mappings and configuration)
+        to ``multi_head_data.pkl``; the head tensors themselves are saved by the
+        parent :class:`TorchComponent` along with the rest of the module tree.
 
         Parameters
         ----------
         path : Path
-            Directory where files are saved.
-        exclude : set, optional
-            Components to exclude from saving.
+            Directory to write to.
+        exclude : Set[str]
+            Set of already-saved object ids, used to avoid saving shared
+            sub-components twice.
         """
         repr_id = object.__repr__(self)
         if repr_id in exclude:
             return
         os.makedirs(path, exist_ok=True)
-        data_path = path / "multi_head_data.pkl"
-        with open(data_path, "wb") as f:
-            pickle.dump(
-                {
-                    "label_attr": self.label_attr,
-                    "label2id": self.label2id,
-                    "id2label": self.id2label,
-                    "loss_config": self.loss_config,
-                    "hidden_size_config": self.hidden_size_config,
-                    "activation_mode_config": self.activation_mode_config,
-                    "dropout_rate_config": self.dropout_rate_config,
-                    "layer_norm_config": self.layer_norm_config,
-                },
-                f,
-            )
+        meta = {
+            "head_names": self.head_names,
+            "heads": {name: head.state_meta() for name, head in self.heads.items()},
+        }
+        with open(path / "multi_head_data.pkl", "wb") as f:
+            pickle.dump(meta, f)
         return super().to_disk(path, exclude=exclude)
 
-    def from_disk(self, path, exclude=tuple()):
+    def from_disk(self, path: Path, exclude: Tuple = tuple()) -> None:
+        """
+        Load the component from disk.
+
+        Restores the per-head label mappings and configuration from
+        ``multi_head_data.pkl`` and rebuilds any head that was not already built
+        at construction, so the parameter shapes match before the parent
+        :class:`TorchComponent` loads the tensors.
+
+        Parameters
+        ----------
+        path : Path
+            Directory to read from.
+        exclude : Tuple
+            Already-loaded object ids, to avoid loading shared sub-components
+            twice.
+        """
         repr_id = object.__repr__(self)
         if repr_id in exclude:
             return
-        data_path = path / "multi_head_data.pkl"
-        with open(data_path, "rb") as f:
-            data = pickle.load(f)
-        self.label_attr = data.get("label_attr", [])
-        self.head_names = self.label_attr
-        self.label2id = data.get("label2id", {})
-        self.id2label = data.get("id2label", {})
-        self.loss_config = data.get("loss_config", {})
-        self.hidden_size_config = data.get("hidden_size_config", {})
-        self.activation_mode_config = data.get("activation_mode_config", {})
-        self.dropout_rate_config = data.get("dropout_rate_config", {})
-        self.layer_norm_config = data.get("layer_norm_config", {})
+        with open(path / "multi_head_data.pkl", "rb") as f:
+            meta = pickle.load(f)
+        self.head_names = meta.get("head_names", self.head_names)
+        for head_name, head_meta in meta.get("heads", {}).items():
+            if head_name in self.heads:
+                head = self.heads[head_name]
+                head.load_meta(head_meta)
+                if not head.built and head.num_classes is not None:
+                    head.build(self.embedding_size)
         super().from_disk(path, exclude=exclude)
