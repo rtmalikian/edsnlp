@@ -44,6 +44,8 @@ docs = [
     "mkdocs-eds@git+https://github.com/aphp/mkdocs-eds.git@main#egg=mkdocs-eds",
     "mike",
     "markdown-grid-tables==0.4.0",
+    "huggingface-hub>=1.19.0",
+    "hf-xet>=1.5.0",
     "edsnlp[ml]",
 ]
 dev = [
@@ -54,6 +56,9 @@ dev = [
     # Data libs
     "pyspark<4.0.0",  # TODO: uncap when we figure out the CI issue with pyspark 4.0.0
     "polars",
+    "datasets",
+    "huggingface-hub>=1.19.0",
+    "hf-xet>=1.5.0",
     "scikit-learn",
     # Packaging
     "poetry",
@@ -73,6 +78,8 @@ dev = [
     "configobj>=5.0.9",
     "tensorboardx>=2.6.4",
     "aim>=3.29.1; python_version<'3.13'",
+    "dvc>=3.67.0",
+    "pip>=26.0.1",
 ]
 # setup = [
 #     "mlconjug3<3.9.0",  # bug https://github.com/Ars-Linguistica/mlconjug3/pull/506
@@ -89,7 +96,7 @@ ml = [
 "Bug Tracker" = "https://github.com/aphp/edsnlp/issues"
 
 [tool.setuptools.dynamic]
-version = { attr = "edsnlp.__version__" }
+version = { attr = "edsnlp._version.__version__" }
 
 [tool.setuptools.package-data]
 "edsnlp" = [
@@ -285,6 +292,7 @@ include = ["edsnlp*"]
 "brat"     = "edsnlp.data:read_brat"  # alias for standoff
 "conll"    = "edsnlp.data:read_conll"
 "polars"   = "edsnlp.data:from_polars"
+"huggingface_dataset"   = "edsnlp.data:from_huggingface_dataset"
 
 [project.entry-points."edsnlp_writers"]
 "spark" =    "edsnlp.data:to_spark"
@@ -294,6 +302,9 @@ include = ["edsnlp*"]
 "brat"     = "edsnlp.data:write_brat"  # alias for standoff
 "polars"   = "edsnlp.data:to_polars"
 "parquet"  = "edsnlp.data:write_parquet"
+"huggingface_dataset"   = "edsnlp.data:to_huggingface_dataset"
+
+
 
 [project.entry-points."edsnlp_loggers"]
 "csv" = "edsnlp.training.loggers:CSVLogger"
@@ -387,6 +398,11 @@ omit-covered-files = false
 # Some tests may download large objects such as the UMLS
 # This timeout is mostly here to kill the CI in the case of deadlocks or infinite loops
 timeout = 600
+markers = [
+    "docs: tests that run the docs snippets",
+    "ml: tests for everything around ML",
+    "processing: tests for processing and stream backends",
+]
 
 [tool.coverage.report]
 precision = 2
@@ -423,18 +439,19 @@ torch-backend = "auto"
 [tool.cibuildwheel]
 skip = [
     "pp*", # Skip PyPy
+    "cp3??t-*", # Skip free-threaded CPython: spaCy/thinc/blis don't publish cp314t wheels yet
     "*-win32", # Skip 32-bit Windows
     "*-manylinux_i686", # Skip 32-bit Linux
     "*-win_arm64", # Skip experimental Windows on ARM
     "*-musllinux*", # Skip slow Linux
     "*-manylinux_ppc64le", # Skip slow Linux
     "*-manylinux_s390x", # Skip slow Linux
-    "*p314*",  # spacy uses confection which uses pydantic v1 which isn't supported on py314
 ]
 
 before-test = 'pip install pytest "urllib3<2"'
 test-extras = "ml"
 test-skip = [
+    # PyTorch no longer publishes macOS x86_64 wheels for recent CPython versions.
     "cp313-macosx_x86_64",
     "cp314-macosx_x86_64",
 ]

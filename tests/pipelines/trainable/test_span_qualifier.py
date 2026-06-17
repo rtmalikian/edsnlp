@@ -5,6 +5,8 @@ from spacy.tokens import Span
 import edsnlp
 from edsnlp.utils.span_getters import get_spans
 
+pytestmark = pytest.mark.ml
+
 pytest.importorskip("torch.nn")
 
 if not Span.has_extension("label"):
@@ -60,7 +62,7 @@ def test_span_qualifier(
         "eds.transformer",
         name="transformer",
         config=dict(
-            model="prajjwal1/bert-tiny",
+            model="hf-internal-testing/tiny-random-bert",
             window=128,
             stride=96,
             word_pooling_mode=word_pooling_mode,

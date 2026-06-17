@@ -7,6 +7,8 @@ from typing_extensions import Literal
 import edsnlp
 import edsnlp.pipes as eds
 
+pytestmark = pytest.mark.ml
+
 pytest.importorskip("torch.nn")
 
 if not Span.has_extension("cui"):
@@ -62,7 +64,7 @@ def test_span_linker(
             embedding=eds.span_pooler(
                 hidden_size=128,
                 embedding=eds.transformer(
-                    model="prajjwal1/bert-tiny",
+                    model="hf-internal-testing/tiny-random-bert",
                     window=128,
                     stride=96,
                 ),

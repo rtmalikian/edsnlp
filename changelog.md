@@ -1,11 +1,57 @@
 # Changelog
 
-## Unreleased
+## v0.22.0 (2026-06-17)
+
+### Added
+
+- `eds.biaffine_dep_parser` now support multiple root decoding, which is mostly useful when processing sequences that contain multiple sentences
+
+### Changed
+
+- CoNLL infered columns warning will be a custom warning from now on
+
+### Fixed
+
+- Fix LLM Markup Extractor to always pass an api (dummy if unset) key to its LLM backend
+- Installing EDS-NLP from a repo clone will now automatically add a `dev.<hash>` suffix to the installed package version
+
+## v0.21.0 (2026-03-26)
+
+### Added
+
+- Add `split_by_values` to span attribute metrics to report per-value scores for multiclass attributes.
+- New `edsnlp.data.from_huggingface_dataset()` and `edsnlp.data.to_huggingface_dataset()` data connectors, with corresponding `hf_ner` and `hf_text` connectors adapted respectively for NER datasets and simple text datasets.
+- Add `edsnlp.load_pipe` to load a specific component or nested subcomponent from a saved pipeline
+- Add support for `overwrite="append"` in `edsnlp.data.write_parquet`
+- Add confidence scores to spans predicted by `eds.extractive_qa`
+- Add DVC-backed tuning support with timeout and parallel trial handling
+- Expose Optuna pruner configuration in `edsnlp.tune` via `pruner={"type": "median"/"percentile", ...}`
+- Add `use_bullet_start` and `bullet_starters` options to `eds.sentences` to treat bullet points as sentence starters after a newline
+- New `span_from_group` parameter in `eds.matcher` and `eds.contextual_matcher` to use the first capturing group in the regex instead of the full match
+- `eds.sentences` can now split on double (or more newlines), with a `hard_newline_count` parameter (e.g. 2 for two newlines), disabled by default
+- We now detect quantities and their unit in cases like "Poids / IMC: 58 / 22"
+- `eds.quantities` now supports prefixed inequalities such as `< 5 mg/L`
+- `eds.quantities` now supports `valueless_patterns` for synthetic quantities such as `positif` / `negatif`
+- `eds.quantities` table integration is more robust, including mixed value/unit layouts and units inferred from table headers
 
 ### Fixed
 
 - Use protocol-provided filesystem when writing parquet files, ie now only telling the program to write parquets to "hdfs:///users/x/y" should suffice.
-- Optimized CRF implementation
+- Optimized CRF implementation (up to twice as fast end to end NER :rocket:)
+- Fix average precision computation to account for the first recall step.
+- In docs and test, we now use `hf-internal-testing/tiny-random-bert` instead of the outdated `prajjwal1/bert-tiny`
+- Infer `LinearSchedule.max_value` from the current parameter value when omitted
+- Warning messages about max tokenizer size are now suppressed, as we already handle windowing in such cases
+- `eds.diabetes` now checks for surrounding negation when checking insulin dependancy
+- `eds.sentences` no longer delays sentence splitting after `.{DIGIT}` patterns, preventing false splits in inputs such as `10.10.2010 : RCP`
+- Fixed average precision computation:
+  - base computation : the initial recall gain from 0 to the first true positive was ignored, but is now accounted for
+  - and instead of being computed from the highest-probability label in `span._.prob`, which could make AP disagree with p/r/f and drop below 1 even on perfect gold to gold comparisons, we now use the actually assigned span attribute value.
+- Expand the capitalized shape patterns used by `eds.sentences` to better detect sentence starts after newline tokens, including CRLF-separated lines
+- Qualifier pipes now correctly take `span_getter` into account when it is passed, including when `on_ents_only=False`, instead of silently falling back to `doc.ents`
+- Disorder components (e.g. `eds.peripheral_vascular_disease`) no longer raise an error in case of ill-assigned statuses
+- Fixed a pattern in `eds.peripheral_vascular_disease`
+- Unpickling quantities should not cause recursion error anymore
 
 ## v0.20.0 (2025-12-12)
 

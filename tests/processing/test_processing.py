@@ -6,6 +6,8 @@ import pandas as pd
 import pytest
 from spacy.tokens import Doc
 
+pytestmark = pytest.mark.processing
+
 text = """
 Motif :
 Le patient est admis le 29 août 2020 pour des difficultés respiratoires.
@@ -97,13 +99,23 @@ def model(blank_nlp):
 params = [
     dict(module="pandas", n_jobs=1),
     dict(module="pandas", n_jobs=-2),
-    dict(module="pyspark", n_jobs=None),
+    pytest.param(
+        dict(module="pyspark", n_jobs=None),
+        marks=pytest.mark.processing,
+        id="pyspark",
+    ),
 ]
 
 try:
     import databricks.koalas  # noqa F401
 
-    params.append(dict(module="koalas", n_jobs=None))
+    params.append(
+        pytest.param(
+            dict(module="koalas", n_jobs=None),
+            marks=pytest.mark.processing,
+            id="koalas",
+        )
+    )
 except ImportError:
     pass
 
@@ -168,6 +180,7 @@ def test_pipelines(param, model):
     )
 
 
+@pytest.mark.processing
 def test_spark_missing_types(model):
     from edsnlp.processing import pipe
 

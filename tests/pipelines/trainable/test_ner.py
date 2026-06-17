@@ -4,6 +4,8 @@ from spacy.tokens import Span
 
 import edsnlp
 
+pytestmark = pytest.mark.ml
+
 pytest.importorskip("torch.nn")
 
 
@@ -22,7 +24,7 @@ def test_ner(ner_mode, window):
         "eds.transformer",
         name="transformer",
         config=dict(
-            model="prajjwal1/bert-tiny",
+            model="hf-internal-testing/tiny-random-bert",
             window=128,
             stride=96,
         ),

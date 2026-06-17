@@ -31,7 +31,6 @@ from typing import (
     Union,
 )
 
-import requests
 import spacy
 import srsly
 from confit import Config
@@ -63,6 +62,9 @@ from .stream import Stream
 
 if TYPE_CHECKING:
     import torch
+
+    from ..pipes.base import BaseComponent
+
 
 EMPTY_LIST = FrozenList()
 FORBIDDEN_AUTO_HF_OWNERS = {
@@ -248,7 +250,7 @@ class Pipeline(Validated):
 
     def add_pipe(
         self,
-        factory: Union[str, Pipe],
+        factory: Union[str, Pipe, "BaseComponent"],
         first: bool = False,
         before: Optional[str] = None,
         after: Optional[str] = None,
@@ -1216,6 +1218,21 @@ def load(
             and model.split("/")[0] not in FORBIDDEN_AUTO_HF_OWNERS
         ):
             try:
+                from huggingface_hub.errors import HfHubHTTPError
+            except ImportError:  # pragma: no cover
+                huggingface_load_errors = (
+                    ImportError,
+                    ValueError,
+                    FileNotFoundError,
+                )
+            else:  # pragma: no cover
+                huggingface_load_errors = (
+                    ImportError,
+                    ValueError,
+                    FileNotFoundError,
+                    HfHubHTTPError,
+                )
+            try:
                 return load_from_huggingface(
                     model,
                     overrides=overrides,
@@ -1224,18 +1241,62 @@ def load(
                     **kwargs,
                     **pipe_selection,
                 )
-            except (
-                ImportError,
-                requests.RequestException,
-                ValueError,
-                FileNotFoundError,
-            ) as e:
+            except huggingface_load_errors as e:
                 base_exc = e
 
     if not isinstance(model, Config):
         raise ValueError(error) from base_exc
 
     return Pipeline.from_config(model, **pipe_selection)
+
+
+@registry.core.register("load_pipe")
+def load_pipe(
+    model: Union[str, Path, Config],
+    pipe: str,
+    overrides: Optional[Dict[str, Any]] = None,
+    *,
+    auto_update: bool = False,
+    install_dependencies: bool = False,
+    **kwargs,
+):
+    """
+    Load a pipeline and return a specific pipe by its deep path.
+
+    Parameters
+    ----------
+    model: Union[str, Path, Config]
+        The config to use for the pipeline, or the path to a config file or a directory.
+    pipe: str
+        Deep path to the pipe under nlp.pipes (e.g. "sentencizer" or "ner.model").
+    overrides: Optional[Dict[str, Any]]
+        Overrides to apply to the config when loading the pipeline.
+    auto_update: bool
+        When installing a pipeline from the Hugging Face Hub, whether to automatically
+        try to update the model, even if a local version is found.
+    install_dependencies: bool
+        When installing a pipeline from the Hugging Face Hub, whether to install the
+        dependencies of the model if they are not already installed.
+
+    Returns
+    -------
+    Any
+        The requested pipe object.
+    """
+    nlp = load(
+        model,
+        overrides=overrides,
+        auto_update=auto_update,
+        install_dependencies=install_dependencies,
+        **kwargs,
+    )
+    current = nlp.pipes
+    for key in pipe.split("."):
+        try:
+            current = getattr(current, key)
+        except AttributeError as e:  # pragma: no cover
+            raise ValueError(f"Pipe path {pipe!r} not found in pipeline.") from e
+    return current
 
 
 def load_from_huggingface(

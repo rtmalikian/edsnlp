@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover
     BitsAndBytesConfig = None
 
 INITIAL_MAX_TOKENS_PER_DEVICE = 32 * 128
+SEQUENCE_LENGTH_WARNING_KEY = "sequence-length-is-longer-than-the-specified-maximum"
 TransformerBatchInput = TypedDict(
     "TransformerBatchInput",
     {
@@ -100,7 +101,7 @@ class Transformer(WordEmbeddingComponent[TransformerBatchInput]):
     nlp = edsnlp.blank("eds")
     nlp.add_pipe(
         eds.transformer(
-            model="prajjwal1/bert-tiny",
+            model="hf-internal-testing/tiny-random-bert",
             window=128,
             stride=96,
         ),
@@ -207,6 +208,8 @@ class Transformer(WordEmbeddingComponent[TransformerBatchInput]):
             self.tokenizer = AutoTokenizer.from_pretrained(model)
         except (HTTPException, ConnectionError):  # pragma: no cover
             self.tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
+        # We handle long docs by splitting into windows, so warning can be suppressed
+        self.tokenizer.deprecation_warnings[SEQUENCE_LENGTH_WARNING_KEY] = True
         self.window = window
         self.stride = stride
         self.training_stride = training_stride
@@ -587,15 +590,15 @@ class Transformer(WordEmbeddingComponent[TransformerBatchInput]):
             )
             word_embeddings[batch["empty_word_indices"]] = self.empty_word_embedding
             return {
-              "embeddings": word_embeddings,
-              "cls": wp_embs[:, 0, :],
+                "embeddings": word_embeddings,
+                "cls": wp_embs[:, 0, :],
             }
         else:
             wp_embs = wp_embs.reshape(-1, self.output_size)[batch["word_indices"]]
             wp_embs = ft.as_folded_tensor(wp_embs, lengths=batch["out_structure"])
             return {
-              "embeddings": wp_embs,
-              "cls": wp_embs[:, 0, :],
+                "embeddings": wp_embs,
+                "cls": wp_embs[:, 0, :],
             }
 
     @staticmethod

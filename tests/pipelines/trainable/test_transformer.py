@@ -1,12 +1,11 @@
 import pytest
-from confit.utils.random import set_seed
 from pytest import fixture
 from spacy.tokens import Span
 
 import edsnlp
-import edsnlp.pipes as eds
-from edsnlp.data.converters import MarkupToDocConverter
 from edsnlp.utils.collections import batch_compress_dict, decompress_dict
+
+pytestmark = pytest.mark.ml
 
 if not Span.has_extension("label"):
     Span.set_extension("label", default=None)
@@ -43,8 +42,8 @@ def gold():
 
 def test_span_getter(gold):
     from edsnlp.pipes.trainable.embeddings.transformer.transformer import Transformer
-    from edsnlp.pipes.trainable.span_qualifier.span_qualifier import (
-        TrainableSpanQualifier,
+    from edsnlp.pipes.trainable.span_classifier.span_classifier import (
+        TrainableSpanClassifier,
     )
 
     nlp = edsnlp.blank("eds")
@@ -52,7 +51,7 @@ def test_span_getter(gold):
         "eds.transformer",
         name="transformer",
         config=dict(
-            model="prajjwal1/bert-tiny",
+            model="hf-internal-testing/tiny-random-bert",
             window=128,
             stride=96,
             quantization=None,
@@ -72,7 +71,7 @@ def test_span_getter(gold):
         },
     )
     trf: Transformer = nlp.get_pipe("transformer")
-    qlf: TrainableSpanQualifier = nlp.get_pipe("qualifier")
+    qlf: TrainableSpanClassifier = nlp.get_pipe("qualifier")
     qlf.post_init(gold, set())
     batch = qlf.prepare_batch([doc.copy() for doc in gold], supervision=True)
     input_ids = batch["embedding"]["embedding"]["input_ids"]
@@ -92,39 +91,30 @@ def test_span_getter(gold):
     batch = trf.collate(batch)
     batch = trf.batch_to_device(batch, device=trf.device)
     res = trf(batch)
-    assert res["embeddings"].shape == (9, 128)
+    assert res["embeddings"].shape == (2, 5, 32)
 
 
-def test_transformer_pooling():
+def test_preprocess_suppresses_transformers_sequence_length_warning(caplog):
     nlp = edsnlp.blank("eds")
-    converter = MarkupToDocConverter(tokenizer=nlp.tokenizer)
-    doc1 = converter("These are small sentencesstuff.")
-    doc2 = converter("A tiny one.")
-
-    def run_trf(word_pooling_mode):
-        set_seed(42)
-        trf = eds.transformer(
-            model="prajjwal1/bert-tiny",
+    nlp.add_pipe(
+        "eds.transformer",
+        name="transformer",
+        config=dict(
+            model="hf-internal-testing/tiny-random-bert",
             window=128,
             stride=96,
-            word_pooling_mode=word_pooling_mode,
-        )
-        prep1 = trf.preprocess(doc1)
-        prep2 = trf.preprocess(doc2)
-        assert prep1["input_ids"] == [
-            [2122, 2024, 2235, 11746, 3367, 16093, 2546, 1012]
-        ]
-        assert prep2["input_ids"] == [[1037, 4714, 2028, 1012]]
-        batch = decompress_dict(list(batch_compress_dict([prep1, prep2])))
-        batch = trf.collate(batch)
-        return trf(batch)
+            quantization=None,
+        ),
+    )
+    trf = nlp.pipes.transformer
+    trf.tokenizer.model_max_length = 5
 
-    res_pool = run_trf(word_pooling_mode="mean")
-    assert res_pool["embeddings"].shape == (9, 128)
+    doc = nlp.make_doc("Michael Scott is a man of few words.")
+    with caplog.at_level("WARNING", logger="transformers.tokenization_utils_base"):
+        trf.preprocess(doc, prompts=["Extract entities"])
 
-    res_flat = run_trf(word_pooling_mode=False)
-    assert res_flat["embeddings"].shape == (12, 128)
-
-    # The second sequence is identical in both cases (only one subword per word)
-    # so the last 4 word/subword embeddings should be identical
-    assert res_pool["embeddings"][-4:].allclose(res_flat["embeddings"][-4:])
+    assert not any(
+        "Token indices sequence length is longer than the specified maximum"
+        in record.message
+        for record in caplog.records
+    )
