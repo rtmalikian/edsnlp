@@ -5,7 +5,14 @@ from contextlib import nullcontext
 
 from tqdm import tqdm
 
-from edsnlp.core.stream import Stream, StreamSentinel
+from edsnlp.core.stream import (
+    Stream,
+    StreamSentinel,
+    is_stream_record,
+    unwrap_stream_record,
+    wrap_stream_record,
+    wrap_stream_record_batch,
+)
 
 doc_size_fns = {
     "words": len,
@@ -51,12 +58,44 @@ def execute_simple_backend(stream: Stream):
     def make_torch_pipe(torch_pipe, disable_after):
         def wrapped(batches):
             for batch in batches:
+                if isinstance(batch, StreamSentinel):
+                    yield batch
+                    continue
+                if batch and is_stream_record(batch[0]):
+                    pending = [item for item in batch if item.error is None]
+                    if not pending:
+                        yield batch
+                        continue
+                else:
+                    pending = batch
                 with autocast_ctx, inference_mode_ctx, no_grad_ctx:
-                    batch_id = hash(tuple(id(x) for x in batch))
+                    batch_id = hash(tuple(id(x) for x in pending))
                     torch_pipe.enable_cache(batch_id)
-                    batch = torch_pipe.batch_process(batch)
-                    if disable_after:
-                        torch_pipe.disable_cache(batch_id)
+                    try:
+                        res = torch_pipe.batch_process(
+                            [unwrap_stream_record(item) for item in pending]
+                        )
+                    except BaseException as exc:  # noqa: BLE001
+                        if batch and is_stream_record(batch[0]):
+                            yield [
+                                item
+                                if item.error is not None
+                                else wrap_stream_record(item, item.value, error=exc)
+                                for item in batch
+                            ]
+                            continue
+                        raise
+                    finally:
+                        if disable_after:
+                            torch_pipe.disable_cache(batch_id)
+                    if pending is batch:
+                        batch = wrap_stream_record_batch(batch, res)
+                    else:
+                        processed = iter(wrap_stream_record_batch(pending, res))
+                        batch = [
+                            item if item.error is not None else next(processed)
+                            for item in batch
+                        ]
                 yield batch
 
         return wrapped

@@ -32,7 +32,13 @@ from typing import (
 import dill
 from tqdm import tqdm
 
-from edsnlp.core.stream import Stage, Stream, StreamSentinel
+from edsnlp.core.stream import (
+    Stage,
+    Stream,
+    StreamSentinel,
+    unwrap_stream_record,
+    wrap_stream_record_batch,
+)
 from edsnlp.data.base import BatchWriter
 from edsnlp.reducers import pickler_dont_save_module_dict
 from edsnlp.utils.collections import (
@@ -252,7 +258,6 @@ def get_multiprocessing_context(has_torch_pipes, process_start_method):
             "Using fork start method with GPU workers may lead to deadlocks. "
             "Consider using process_start_method='spawn' instead."
         )
-        method = "spawn"
 
     # Avoid fork if HDFS/JVM already loaded
     if has_hdfs and method == "fork":
@@ -648,10 +653,12 @@ class CPUWorker(Worker):
                 k: v.to("cpu") if hasattr(v, "to") else v for k, v in result.items()
             }
             _, docs, inputs, _ = slot
+            unwrapped_docs = [unwrap_stream_record(doc) for doc in docs]
             if postprocess:
-                docs = postprocess(docs, result, inputs)
+                docs = postprocess(unwrapped_docs, result, inputs)
             else:
                 docs = result
+            docs = wrap_stream_record_batch(slot[1], docs)
             slot[3] = docs
             if deterministic:
                 while x and x[0][3] is not None:
@@ -672,6 +679,7 @@ class CPUWorker(Worker):
             if isinstance(docs, StreamSentinel):
                 self.active_batches[stage].append([None, None, None, docs])
                 continue
+            unwrapped_docs = [unwrap_stream_record(doc) for doc in docs]
             batch_id = str(hash(tuple(id(x) for x in docs)))[-8:] + "-" + self.uid
             torch_pipe.enable_cache(batch_id)
             if stage == 0:
@@ -688,12 +696,12 @@ class CPUWorker(Worker):
             task_idx += 1
             device = self.devices[gpu_idx]
             if hasattr(torch_pipe, "preprocess"):
-                inputs = [torch_pipe.preprocess(x) for x in docs]
+                inputs = [torch_pipe.preprocess(x) for x in unwrapped_docs]
                 batch = decompress_dict(list(batch_compress_dict(inputs)))
                 batch = torch_pipe.collate(batch)
                 batch = torch_pipe.batch_to_device(batch, device=device)
             else:
-                batch = torch_pipe.prepare_batch(docs, device=device)
+                batch = torch_pipe.prepare_batch(unwrapped_docs, device=device)
                 inputs = None
 
             self.active_batches[stage].append([batch_id, docs, inputs, None])

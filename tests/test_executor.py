@@ -1,0 +1,312 @@
+import asyncio
+
+import pytest
+import spacy.tokens
+import xxhash
+
+import edsnlp
+import edsnlp.pipes as eds
+from edsnlp.core.executor import StreamExecutor
+from edsnlp.core.stream import Batchable, BatchifyOp, MapBatchesOp, Stream, UnbatchifyOp
+from edsnlp.utils.batching import batchify
+
+try:
+    import foldedtensor as ft
+    import torch
+
+    from edsnlp.pipes.trainable.embeddings.typing import WordEmbeddingComponent
+except ImportError:  # pragma: no cover
+    ft = torch = None
+    WordEmbeddingComponent = object
+
+
+class DumbEmbedding(WordEmbeddingComponent):
+    output_size = 4
+    span_getter = None
+
+    def __init__(self, nlp=None, name="dumb_embedding"):
+        super().__init__(nlp, name)
+        self.dummy = torch.nn.Parameter(torch.zeros(1))
+
+    def preprocess(self, doc, *, contexts=None, **kwargs):
+        contexts = contexts if contexts is not None else [doc[:]]
+        return {
+            "hashes": [
+                [
+                    [
+                        xxhash.xxh32_intdigest(token.text.lower(), seed=idx)
+                        for idx in range(self.output_size)
+                    ]
+                    for token in context
+                ]
+                for context in contexts
+            ],
+        }
+
+    def collate(self, batch):
+        contexts = [context for sample in batch["hashes"] for context in sample]
+
+        indices = ft.as_folded_tensor(
+            [list(range(len(context))) for context in contexts],
+            data_dims=("word",),
+            full_names=("context", "word"),
+            dtype=torch.long,
+        )
+        vectors = torch.as_tensor(
+            [
+                [
+                    ((word_hash >> (8 * dim)) & 0xFF) / 255
+                    for dim, word_hash in enumerate(word_hashes)
+                ]
+                for context in contexts
+                for word_hashes in context
+            ],
+            dtype=torch.float,
+        )
+        return {"embeddings": indices.with_data(vectors).refold("context", "word")}
+
+    def forward(self, batch):
+        return {"embeddings": batch["embeddings"]}
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.mark.anyio
+async def test_executor_async_smoke():
+    stream = Stream()
+    executor = stream.executor()
+    assert isinstance(executor, StreamExecutor)
+    assert executor.stream is stream
+    async with executor as entered:
+        assert entered is executor
+
+
+@pytest.mark.anyio
+async def test_executor_simple_backend():
+    async with Stream().map(lambda x: x.upper()).executor() as executor:
+        fut1 = executor.submit("foo")
+        fut2 = executor.submit("bar")
+        assert await asyncio.gather(fut1, fut2) == ["FOO", "BAR"]
+
+
+@pytest.mark.anyio
+async def test_executor_item_error():
+    def raise_on_bad(item):
+        if item == "bad":
+            raise ValueError("bad item")
+        return item.upper()
+
+    async with Stream().map(raise_on_bad).executor() as executor:
+        good = executor.submit("foo")
+        bad = executor.submit("bad")
+        later = executor.submit("bar")
+
+        assert await good == "FOO"
+        with pytest.raises(ValueError, match="bad item"):
+            await bad
+        assert await later == "BAR"
+        assert await executor.submit("baz") == "BAZ"
+
+
+@pytest.mark.anyio
+async def test_executor_batch_error():
+    def raise_on_bad_batch(batch):
+        if "bad" in batch:
+            raise ValueError("bad batch")
+        return [item.upper() for item in batch]
+
+    stream = Stream(
+        ops=[
+            BatchifyOp(4, batchify),
+            MapBatchesOp(
+                Batchable(raise_on_bad_batch),
+                {},
+                elementwise=True,
+            ),
+            UnbatchifyOp(),
+        ]
+    )
+    async with stream.executor() as executor:
+        futures = [
+            executor.submit(item) for item in ["a", "bad", "c", "d", "e", "f", "g", "h"]
+        ]
+        results = await asyncio.gather(*futures, return_exceptions=True)
+
+    assert [type(result) for result in results[:4]] == [ValueError] * 4
+    assert [str(result) for result in results[:4]] == ["bad batch"] * 4
+    assert results[4:] == ["E", "F", "G", "H"]
+
+
+@pytest.mark.anyio
+async def test_executor_multiprocessing_item_error():
+    def raise_on_bad(item):
+        if item == "bad":
+            raise ValueError("bad item")
+        return item.upper()
+
+    stream = (
+        Stream()
+        .map(raise_on_bad)
+        .set_processing(
+            backend="multiprocessing",
+            num_cpu_workers=2,
+        )
+    )
+    async with stream.executor() as executor:
+        results = await asyncio.gather(
+            executor.submit("foo"),
+            executor.submit("bad"),
+            executor.submit("bar"),
+            return_exceptions=True,
+        )
+        assert results[0] == "FOO"
+        assert isinstance(results[1], ValueError)
+        assert str(results[1]) == "bad item"
+        assert results[2] == "BAR"
+        assert await executor.submit("baz") == "BAZ"
+
+
+@pytest.mark.anyio
+async def test_executor_multiprocessing_backend():
+    stream = (
+        Stream()
+        .map(lambda x: x.upper())
+        .set_processing(
+            backend="multiprocessing",
+            num_cpu_workers=2,
+        )
+    )
+    async with stream.executor() as executor:
+        futures = [executor.submit("foo"), executor.submit("bar")]
+        assert await asyncio.gather(*futures) == ["FOO", "BAR"]
+
+
+@pytest.mark.anyio
+async def test_executor_batch_wait_timeout():
+    stream = Stream(
+        ops=[
+            BatchifyOp(4, batchify),
+            MapBatchesOp(
+                Batchable(lambda batch: [item.upper() for item in batch]),
+                {},
+                elementwise=True,
+            ),
+            UnbatchifyOp(),
+        ]
+    )
+    executor = stream.executor(batch_wait_timeout=None)
+    try:
+        futures = [executor.submit(str(i)) for i in range(18)]
+        done, pending = await asyncio.wait(futures, timeout=1.0)
+        assert len(done) == 16
+        assert len(pending) == 2
+    finally:
+        await executor.aclose()
+    assert await asyncio.gather(*futures) == [str(i).upper() for i in range(18)]
+
+    async with stream.executor(batch_wait_timeout=0.01) as executor:
+        futures = [executor.submit(str(i)) for i in range(18)]
+        assert await asyncio.gather(*futures) == [str(i).upper() for i in range(18)]
+
+
+@pytest.mark.anyio
+async def test_executor_map_pipeline():
+    nlp = edsnlp.blank("eds")
+    async with (
+        Stream().map_pipeline(nlp).map(lambda doc: doc.text).executor() as executor
+    ):
+        assert await executor.submit("hello") == "hello"
+
+
+@pytest.mark.anyio
+@pytest.mark.filterwarnings("ignore:Using fork start method with GPU workers")
+async def test_executor_map_torch_component():
+    pytest.importorskip("torch")
+
+    if not spacy.tokens.Span.has_extension("cui"):
+        spacy.tokens.Span.set_extension("cui", default=None)
+
+    words = ["folfox", "doliprane", "doliprone", "patiente", "docteur"]
+
+    nlp = edsnlp.blank("eds")
+    nlp.add_pipe(
+        eds.span_linker(
+            rescale=20.0,
+            threshold=0.0,
+            metric="cosine",
+            reference_mode="synonym",
+            probability_mode="softmax",
+            span_getter=["ents"],
+            context_getter=["ents"],
+            embedding=eds.span_pooler(
+                hidden_size=None,
+                embedding=DumbEmbedding(),
+            ),
+        ),
+        name="linker",
+    )
+
+    def convert(entry):
+        doc = nlp.make_doc(entry["STR"].lower()[:100])
+        span = spacy.tokens.Span(doc, 0, len(doc), label=entry["GRP"])
+        span._.cui = entry["CUI"]
+        doc.ents = [span]
+        return doc
+
+    linker: eds.span_linker = nlp.get_pipe("linker")
+
+    synonyms = edsnlp.data.from_iterable(
+        [{"STR": word, "CUI": word, "GRP": "ENTITY"} for word in words],
+        converter=convert,
+    )
+    assert linker.attributes == ["cui"]
+    nlp.post_init(synonyms)
+
+    def dict_to_doc(entry):
+        doc = nlp.make_doc(entry["text"])
+        doc.ents = [spacy.tokens.Span(doc, 0, len(doc), label="ENTITY")]
+        return doc
+
+    def doc_to_dict(doc):
+        ent = doc.ents[0]
+        return {"text": doc.text, "cui": ent._.cui}
+
+    samples = [{"text": w} for _ in range(8) for w in words]
+
+    stream = (
+        Stream()
+        .map(dict_to_doc)
+        .map_pipeline(nlp, batch_size=4)
+        .map(doc_to_dict)
+        .set_processing(
+            backend="multiprocessing",
+            num_cpu_workers=2,
+            deterministic=False,
+            process_start_method="fork",
+        )
+    )
+    async with stream.executor() as executor:
+        first = [executor.submit(sample) for sample in samples[:18]]
+        first_results = await asyncio.gather(*first)
+        second = [executor.submit(sample) for sample in samples[18:20]]
+        second_results = await asyncio.gather(*second)
+        third = [executor.submit(sample) for sample in samples[20:]]
+        third_results = await asyncio.gather(*third)
+        results = [
+            *first_results,
+            *second_results,
+            *third_results,
+        ]
+
+    assert len(results) == 40
+    assert all(isinstance(result, dict) for result in results)
+    assert results == [
+        {
+            "text": sample["text"],
+            "cui": sample["text"],
+        }
+        for sample in samples
+    ]

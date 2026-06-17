@@ -7,6 +7,7 @@ import textwrap
 import warnings
 from collections import namedtuple
 from copy import copy
+from dataclasses import dataclass, field
 from functools import wraps
 from inspect import isgeneratorfunction, signature
 from typing import (
@@ -66,6 +67,52 @@ Batchable = namedtuple("Batchable", ["batch_process"])
 def make_kwargs_str(kwargs, first=True):
     pre_sep, join_sep = ("", ", ") if first else (", ", "")
     return join_sep.join(pre_sep + f"{k}={v!r}" for k, v in kwargs.items())
+
+
+@dataclass
+class StreamRecord:
+    """
+    Optional wrapper for preserving inputs identity through elementwise streams.
+    Normal streams pass plain values and do not require records. It's needed by
+    executors that use records, since an output must be matched with the submitted input
+    that produced it.
+    """
+
+    id: Any
+    value: Any
+    error: Optional[BaseException] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __len__(self):
+        return len(self.value)
+
+
+def is_stream_record(item):
+    return isinstance(item, StreamRecord)
+
+
+def unwrap_stream_record(item):
+    return item.value if is_stream_record(item) else item
+
+
+def wrap_stream_record(item, value, error=None):
+    if not is_stream_record(item):
+        return value
+
+    return StreamRecord(item.id, value, error=error, metadata=dict(item.metadata))
+
+
+def wrap_stream_record_batch(batch, values):
+    if not batch or not is_stream_record(batch[0]):
+        return values
+    values = list(values)
+    if len(batch) != len(values):
+        raise ValueError("Elementwise batch operation changed the batch size")
+
+    return [
+        StreamRecord(item.id, value, metadata=dict(item.metadata))
+        for item, value in zip(batch, values)
+    ]
 
 
 class Op(abc.ABC):
@@ -159,15 +206,26 @@ class MapOp(Op):
             if isinstance(item, StreamSentinel):
                 yield item
                 continue
+            if is_stream_record(item) and item.error is not None:
+                yield item
+                continue
 
             CONTEXT[0], old = self.context, CONTEXT[0]
-            res = self.pipe(item, **self.kwargs)
-            CONTEXT[0] = old
+            try:
+                res = self.pipe(unwrap_stream_record(item), **self.kwargs)
+            except BaseException as exc:  # noqa: BLE001
+                CONTEXT[0] = old
+                if is_stream_record(item):
+                    yield wrap_stream_record(item, item.value, error=exc)
+                    continue
+                raise
+            else:
+                CONTEXT[0] = old
 
             if self.is_generator:
                 yield from res
             else:
-                yield res
+                yield wrap_stream_record(item, res)
 
     def __repr__(self):
         if hasattr(self.pipe, "__self__"):
@@ -193,11 +251,41 @@ class MapBatchesOp(Op):
                 if isinstance(batch, StreamSentinel):
                     yield batch
                     continue
+                if batch and is_stream_record(batch[0]):
+                    pending = [item for item in batch if item.error is None]
+                    if not pending:
+                        yield batch
+                        continue
+                else:
+                    pending = batch
                 CONTEXT[0], old = self.context, CONTEXT[0]
-                res = self.pipe.batch_process(batch, **self.kwargs)
-                CONTEXT[0] = old
-                res = list(res) if self.is_generator else (res,)
-                yield from res
+                try:
+                    res = self.pipe.batch_process(
+                        [unwrap_stream_record(item) for item in pending],
+                        **self.kwargs,
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    CONTEXT[0] = old
+                    if batch and is_stream_record(batch[0]):
+                        yield [
+                            item
+                            if item.error is not None
+                            else wrap_stream_record(item, item.value, error=exc)
+                            for item in batch
+                        ]
+                        continue
+                    raise
+                else:
+                    CONTEXT[0] = old
+                res = list(res) if self.is_generator else res
+                if pending is batch:
+                    yield wrap_stream_record_batch(batch, res)
+                else:
+                    processed = iter(wrap_stream_record_batch(pending, res))
+                    yield [
+                        item if item.error is not None else next(processed)
+                        for item in batch
+                    ]
         else:
             for batch in batches:
                 if isinstance(batch, StreamSentinel):
@@ -205,15 +293,24 @@ class MapBatchesOp(Op):
                     continue
                 results = []
                 for item in batch:
+                    if is_stream_record(item) and item.error is not None:
+                        results.append(item)
+                        continue
                     CONTEXT[0], old = self.context, CONTEXT[0]
-                    res = (
-                        item
-                        if isinstance(item, StreamSentinel)
-                        else self.pipe(item, **self.kwargs)
-                    )
-                    CONTEXT[0] = old
+                    try:
+                        res = self.pipe(unwrap_stream_record(item), **self.kwargs)
+                    except BaseException as exc:  # noqa: BLE001
+                        CONTEXT[0] = old
+                        if is_stream_record(item):
+                            results.append(
+                                wrap_stream_record(item, item.value, error=exc)
+                            )
+                            continue
+                        raise
+                    else:
+                        CONTEXT[0] = old
                     res = list(res) if self.is_generator else (res,)
-                    results.extend(res)
+                    results.extend(wrap_stream_record(item, value) for value in res)
                 yield results
 
     def __repr__(self):
@@ -371,7 +468,7 @@ class Stream(metaclass=MetaStream):
         autocast: Union[bool, Any] = None,
         show_progress: bool = False,
         gpu_pipe_names: Optional[List[str]] = None,
-        process_start_method: Optional[Literal["fork", "spawn"]] = None,
+        process_start_method: Optional[Literal["fork", "forkserver", "spawn"]] = None,
         gpu_worker_devices: Optional[List[str]] = None,
         cpu_worker_devices: Optional[List[str]] = None,
         deterministic: bool = True,
@@ -425,9 +522,10 @@ class Stream(metaclass=MetaStream):
             List of pipe names to accelerate on a GPUWorker, defaults to all pipes
             that inherit from TorchComponent. Only used with "multiprocessing" backend.
             Inferred from the pipeline if not set.
-        process_start_method: Optional[Literal["fork", "spawn"]]
-            Whether to use "fork" or "spawn" as the start method for the multiprocessing
-            backend. The default is "fork" on Unix systems and "spawn" on Windows.
+        process_start_method: Optional[Literal["fork", "forkserver", "spawn"]]
+            Whether to use "fork", "forkserver" or "spawn" as the start method for the
+            multiprocessing backend. The default is "fork" on Unix systems and "spawn"
+            on Windows.
 
             - "fork" is the default start method on Unix systems and is the fastest
                 start method, but it is not available on Windows, can cause issues
@@ -920,6 +1018,22 @@ class Stream(metaclass=MetaStream):
         execute = getattr(edsnlp.processing, f"execute_{backend}_backend")
         return execute(self)
 
+    def executor(
+        self,
+        *,
+        batch_wait_timeout: Optional[Union[float, Literal["auto"]]] = "auto",
+        min_batch_wait: float = 0.001,
+        max_batch_wait: float = 0.05,
+    ):
+        from edsnlp.core.executor import StreamExecutor
+
+        return StreamExecutor(
+            self,
+            batch_wait_timeout=batch_wait_timeout,
+            min_batch_wait=min_batch_wait,
+            max_batch_wait=max_batch_wait,
+        )
+
     def __iter__(self):
         return iter(self.execute())
 
@@ -1068,7 +1182,9 @@ class Stream(metaclass=MetaStream):
                 f"Some operations require sentinel values ({sentinel_str}), "
                 f"but these are not supported in when `deterministic=False`."
             )
-        if not (requires_sentinels <= self.reader.emitted_sentinels):
+        if self.reader is not None and not (
+            requires_sentinels <= self.reader.emitted_sentinels
+        ):
             raise ValueError(
                 f"Some operations require sentinel values ({sentinel_str}), "
                 f"but the reader does not emit these values "
