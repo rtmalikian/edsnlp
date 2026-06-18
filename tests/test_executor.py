@@ -69,6 +69,20 @@ class DumbEmbedding(WordEmbeddingComponent):
         return {"embeddings": batch["embeddings"]}
 
 
+def prepare_gpu_error_batch(batch, device):
+    return list(batch)
+
+
+def raise_on_bad_gpu_batch(batch):
+    if "bad" in batch:
+        raise ValueError("bad gpu batch")
+    return {"items": [item.upper() for item in batch]}
+
+
+def postprocess_gpu_error_batch(docs, result, inputs=None):
+    return result["items"]
+
+
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
@@ -153,6 +167,7 @@ async def test_executor_multiprocessing_item_error():
         .set_processing(
             backend="multiprocessing",
             num_cpu_workers=2,
+            deterministic=False,
         )
     )
     async with stream.executor() as executor:
@@ -167,6 +182,44 @@ async def test_executor_multiprocessing_item_error():
         assert str(results[1]) == "bad item"
         assert results[2] == "BAR"
         assert await executor.submit("baz") == "BAZ"
+
+
+@pytest.mark.anyio
+@pytest.mark.filterwarnings("ignore:Using fork start method with GPU workers")
+async def test_executor_multiprocessing_gpu_forward_error():
+    pytest.importorskip("torch")
+
+    stream = (
+        Stream()
+        .map_gpu(
+            prepare_gpu_error_batch,
+            raise_on_bad_gpu_batch,
+            postprocess=postprocess_gpu_error_batch,
+            batch_size=4,
+        )
+        .set_processing(
+            backend="multiprocessing",
+            num_cpu_workers=2,
+            num_gpu_workers=1,
+            gpu_worker_devices=["cpu"],
+            deterministic=False,
+            process_start_method="spawn",
+        )
+    )
+    async with stream.executor() as executor:
+        results = await asyncio.gather(
+            *[executor.submit(item) for item in ["a", "bad", "c", "d"]],
+            return_exceptions=True,
+        )
+        assert [type(result) for result in results] == [ValueError] * 4
+        assert {
+            str(result) for result in results if isinstance(result, ValueError)
+        } == {"bad gpu batch"}
+        results = await asyncio.gather(
+            *[executor.submit(item) for item in ["e", "f", "g", "h"]],
+            return_exceptions=True,
+        )
+        assert results == ["E", "F", "G", "H"]
 
 
 @pytest.mark.anyio

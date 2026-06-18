@@ -35,8 +35,10 @@ from tqdm import tqdm
 from edsnlp.core.stream import (
     Stage,
     Stream,
+    StreamRecord,
     StreamSentinel,
     unwrap_stream_record,
+    wrap_stream_record,
     wrap_stream_record_batch,
 )
 from edsnlp.data.base import BatchWriter
@@ -649,16 +651,48 @@ class CPUWorker(Worker):
         for batch_id, result in items:
             x = self.active_batches[stage - 1]
             slot = next(s for s in x if s[0] == batch_id)
-            result = {
-                k: v.to("cpu") if hasattr(v, "to") else v for k, v in result.items()
-            }
-            _, docs, inputs, _ = slot
-            unwrapped_docs = [unwrap_stream_record(doc) for doc in docs]
-            if postprocess:
-                docs = postprocess(unwrapped_docs, result, inputs)
+            _, docs, inputs, output, pending = slot
+            has_records = docs and isinstance(docs[0], StreamRecord)
+            if output is not None:
+                docs = output
+            elif isinstance(result, Exception):
+                if has_records:
+                    docs = [
+                        item
+                        if item.error is not None
+                        else wrap_stream_record(item, item.value, error=result)
+                        for item in docs
+                    ]
+                else:
+                    raise result
             else:
-                docs = result
-            docs = wrap_stream_record_batch(slot[1], docs)
+                result = {
+                    k: v.to("cpu") if hasattr(v, "to") else v for k, v in result.items()
+                }
+                unwrapped_docs = [unwrap_stream_record(doc) for doc in pending]
+                try:
+                    if postprocess:
+                        processed = postprocess(unwrapped_docs, result, inputs)
+                    else:
+                        processed = result
+                except Exception as exc:
+                    if has_records:
+                        docs = [
+                            item
+                            if item.error is not None
+                            else wrap_stream_record(item, item.value, error=exc)
+                            for item in docs
+                        ]
+                    else:
+                        raise
+                else:
+                    processed = iter(wrap_stream_record_batch(pending, processed))
+                    docs = [
+                        item
+                        if isinstance(item, StreamRecord) and item.error is not None
+                        else next(processed)
+                        for item in docs
+                    ]
             slot[3] = docs
             if deterministic:
                 while x and x[0][3] is not None:
@@ -677,11 +711,16 @@ class CPUWorker(Worker):
         torch_pipe = self.stages[stage].gpu_op
         for docs in items:
             if isinstance(docs, StreamSentinel):
-                self.active_batches[stage].append([None, None, None, docs])
+                self.active_batches[stage].append([None, None, None, docs, None])
                 continue
-            unwrapped_docs = [unwrap_stream_record(doc) for doc in docs]
+            has_records = docs and isinstance(docs[0], StreamRecord)
+            should_fail_on_error = bool(has_records)
+            pending = (
+                [doc for doc in docs if doc.error is None]
+                if should_fail_on_error
+                else docs
+            )
             batch_id = str(hash(tuple(id(x) for x in docs)))[-8:] + "-" + self.uid
-            torch_pipe.enable_cache(batch_id)
             if stage == 0:
                 gpu_idx = self.schedule[task_idx % len(self.schedule)]
                 self.batch_devices[batch_id] = gpu_idx
@@ -695,16 +734,47 @@ class CPUWorker(Worker):
                 gpu_idx = self.batch_devices[batch_id]
             task_idx += 1
             device = self.devices[gpu_idx]
-            if hasattr(torch_pipe, "preprocess"):
-                inputs = [torch_pipe.preprocess(x) for x in unwrapped_docs]
-                batch = decompress_dict(list(batch_compress_dict(inputs)))
-                batch = torch_pipe.collate(batch)
-                batch = torch_pipe.batch_to_device(batch, device=device)
+            output = None
+            if pending:
+                torch_pipe.enable_cache(batch_id)
+                unwrapped_docs = [unwrap_stream_record(doc) for doc in pending]
+                try:
+                    if hasattr(torch_pipe, "preprocess"):
+                        inputs = [torch_pipe.preprocess(x) for x in unwrapped_docs]
+                        batch = decompress_dict(list(batch_compress_dict(inputs)))
+                        batch = torch_pipe.collate(batch)
+                        batch = torch_pipe.batch_to_device(batch, device=device)
+                    else:
+                        batch = torch_pipe.prepare_batch(unwrapped_docs, device=device)
+                        inputs = None
+                except Exception as exc:
+                    if should_fail_on_error:
+                        output = [
+                            item
+                            if item.error is not None
+                            else wrap_stream_record(item, item.value, error=exc)
+                            for item in docs
+                        ]
+                        inputs = batch = None
+                        pending = []
+                    else:
+                        raise
             else:
-                batch = torch_pipe.prepare_batch(unwrapped_docs, device=device)
-                inputs = None
+                inputs = batch = None
+                output = docs
 
-            self.active_batches[stage].append([batch_id, docs, inputs, None])
+            self.active_batches[stage].append([batch_id, docs, inputs, output, pending])
+
+            if not pending:
+                name = f"from-{gpu_idx}_to-stage-{stage + 1}_of-{self.uid}"
+                queue = self.data_queues[name]
+                t = time.time()
+                queue.put((batch_id, None))
+                self.waiting_times["put-" + name] += time.time() - t
+                if stage == len(self.stages) - 2:
+                    torch_pipe.disable_cache(batch_id)
+                    self.batch_devices.pop(batch_id, None)
+                continue
 
             name = f"from-{self.uid}_to-stage-{stage}_of-{gpu_idx}"
             queue = self.data_queues[name]
@@ -801,7 +871,10 @@ class GPUWorker(Worker):
 
                     pipe = self.stages[stage].gpu_op
                     pipe.enable_cache(batch_id)
-                    batch = pipe(batch)
+                    try:
+                        batch = pipe(batch)
+                    except Exception as exc:
+                        batch = exc
 
                     # Put item into the queue
                     name = f"from-{self.uid}_to-stage-{stage + 1}_of-{cpu_id}"
@@ -1321,6 +1394,24 @@ class MultiprocessingStreamExecutor:
         for thread in self.queue_feeder_threads:
             thread.join()
         self.final_barrier.wait()
+        for worker in (*self.cpu_workers, *self.gpu_workers):
+            worker.join()
+
+        queues = [
+            self.main_control_queue,
+            *self.worker_control_queues.values(),
+            *self.data_queues.values(),
+        ]
+        seen_queues = set()
+        for queue in queues:
+            if id(queue) in seen_queues:
+                continue
+            seen_queues.add(id(queue))
+            try:
+                queue.close()
+                queue.join_thread()
+            except (OSError, ValueError):
+                pass
 
     def send_stop_signals(self):
         if self.stopped:

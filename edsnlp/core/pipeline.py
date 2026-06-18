@@ -264,16 +264,16 @@ class Pipeline(Validated):
         ----------
         factory: Union[str, Pipe]
             The name of the component to add or the component itself
-        name: Optional[str]
+        name: str | None
             The name of the component. If not provided, the name of the component
             will be used if it has one (.name), otherwise the factory name will be used.
         first: bool
             Whether to add the component to the beginning of the pipeline. This argument
             is mutually exclusive with `before` and `after`.
-        before: Optional[str]
+        before: str | None
             The name of the component to add the new component before. This argument is
             mutually exclusive with `after` and `first`.
-        after: Optional[str]
+        after: str | None
             The name of the component to add the new component after. This argument is
             mutually exclusive with `before` and `first`.
         config: Dict[str, Any]

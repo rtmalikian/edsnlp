@@ -73,9 +73,8 @@ def make_kwargs_str(kwargs, first=True):
 class StreamRecord:
     """
     Optional wrapper for preserving inputs identity through elementwise streams.
-    Normal streams pass plain values and do not require records. It's needed by
-    executors that use records, since an output must be matched with the submitted input
-    that produced it.
+    Normal streams pass plain values and do not require records. Executors use
+    records to match outputs with the submitted inputs that produced them.
     """
 
     id: Any
@@ -87,23 +86,19 @@ class StreamRecord:
         return len(self.value)
 
 
-def is_stream_record(item):
-    return isinstance(item, StreamRecord)
-
-
 def unwrap_stream_record(item):
-    return item.value if is_stream_record(item) else item
+    return item.value if isinstance(item, StreamRecord) else item
 
 
 def wrap_stream_record(item, value, error=None):
-    if not is_stream_record(item):
+    if not isinstance(item, StreamRecord):
         return value
 
     return StreamRecord(item.id, value, error=error, metadata=dict(item.metadata))
 
 
 def wrap_stream_record_batch(batch, values):
-    if not batch or not is_stream_record(batch[0]):
+    if not batch or not isinstance(batch[0], StreamRecord):
         return values
     values = list(values)
     if len(batch) != len(values):
@@ -206,7 +201,7 @@ class MapOp(Op):
             if isinstance(item, StreamSentinel):
                 yield item
                 continue
-            if is_stream_record(item) and item.error is not None:
+            if isinstance(item, StreamRecord) and item.error is not None:
                 yield item
                 continue
 
@@ -215,7 +210,7 @@ class MapOp(Op):
                 res = self.pipe(unwrap_stream_record(item), **self.kwargs)
             except BaseException as exc:  # noqa: BLE001
                 CONTEXT[0] = old
-                if is_stream_record(item):
+                if isinstance(item, StreamRecord):
                     yield wrap_stream_record(item, item.value, error=exc)
                     continue
                 raise
@@ -251,7 +246,7 @@ class MapBatchesOp(Op):
                 if isinstance(batch, StreamSentinel):
                     yield batch
                     continue
-                if batch and is_stream_record(batch[0]):
+                if batch and isinstance(batch[0], StreamRecord):
                     pending = [item for item in batch if item.error is None]
                     if not pending:
                         yield batch
@@ -266,7 +261,7 @@ class MapBatchesOp(Op):
                     )
                 except BaseException as exc:  # noqa: BLE001
                     CONTEXT[0] = old
-                    if batch and is_stream_record(batch[0]):
+                    if batch and isinstance(batch[0], StreamRecord):
                         yield [
                             item
                             if item.error is not None
@@ -293,7 +288,7 @@ class MapBatchesOp(Op):
                     continue
                 results = []
                 for item in batch:
-                    if is_stream_record(item) and item.error is not None:
+                    if isinstance(item, StreamRecord) and item.error is not None:
                         results.append(item)
                         continue
                     CONTEXT[0], old = self.context, CONTEXT[0]
@@ -301,7 +296,7 @@ class MapBatchesOp(Op):
                         res = self.pipe(unwrap_stream_record(item), **self.kwargs)
                     except BaseException as exc:  # noqa: BLE001
                         CONTEXT[0] = old
-                        if is_stream_record(item):
+                        if isinstance(item, StreamRecord):
                             results.append(
                                 wrap_stream_record(item, item.value, error=exc)
                             )
@@ -1032,6 +1027,46 @@ class Stream(metaclass=MetaStream):
             batch_wait_timeout=batch_wait_timeout,
             min_batch_wait=min_batch_wait,
             max_batch_wait=max_batch_wait,
+        )
+
+    def to_ray_serve(
+        self,
+        *,
+        name="default",
+        route_prefix="/",
+        input_converter=None,
+        input_converter_kwargs=None,
+        output_converter=None,
+        output_converter_kwargs=None,
+        executor_kwargs=None,
+        deployment_options=None,
+        infer_processing: bool = True,
+        run: bool = True,
+        start: bool = True,
+        proxy_location=None,
+        http_options=None,
+        grpc_options=None,
+        logging_config=None,
+    ):
+        from edsnlp.processing.ray import to_ray_serve
+
+        return to_ray_serve(
+            self,
+            name=name,
+            route_prefix=route_prefix,
+            input_converter=input_converter,
+            input_converter_kwargs=input_converter_kwargs,
+            output_converter=output_converter,
+            output_converter_kwargs=output_converter_kwargs,
+            executor_kwargs=executor_kwargs,
+            deployment_options=deployment_options,
+            infer_processing=infer_processing,
+            run=run,
+            start=start,
+            proxy_location=proxy_location,
+            http_options=http_options,
+            grpc_options=grpc_options,
+            logging_config=logging_config,
         )
 
     def __iter__(self):

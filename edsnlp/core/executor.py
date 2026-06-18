@@ -107,7 +107,7 @@ class StreamExecutor:
         min_batch_wait: float = 0.001,
         max_batch_wait: float = 0.05,
     ):
-        self._validate(stream)
+        self.validate(stream)
         self.stream = stream
         self._task_ids = count()
         self._input_queue = Queue()
@@ -145,7 +145,7 @@ class StreamExecutor:
             config=stream.config,
         )
         self.runner = runner_stream.execute()
-        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
     def submit(self, item):
@@ -170,21 +170,21 @@ class StreamExecutor:
             self._input_queue.put(STOP)
         self.thread.join()
 
-    def _run(self):
+    def run(self):
         try:
             for item in self.runner:
                 if isinstance(item, StreamSentinel):
                     continue
                 if not isinstance(item, StreamRecord):
                     raise TypeError("Executor stream must preserve stream records")
-                self._resolve(item)
+                self.resolve(item)
         except BaseException as exc:  # noqa: BLE001
             self._error = exc
             self.fail_pending(exc)
         else:
             self.fail_pending(RuntimeError("Executor closed"))
 
-    def _resolve(self, item):
+    def resolve(self, item):
         with self._lock:
             future = self._futures.pop(item.id, None)
             loop = self._loops.pop(item.id, None)
@@ -245,7 +245,7 @@ class StreamExecutor:
         await self.aclose()
 
     @staticmethod
-    def _validate(stream: "Stream") -> None:
+    def validate(stream: "Stream") -> None:
         if stream.reader is not None:
             raise ValueError(
                 "Executors can only be built from streams without a reader"

@@ -7,8 +7,8 @@ from tqdm import tqdm
 
 from edsnlp.core.stream import (
     Stream,
+    StreamRecord,
     StreamSentinel,
-    is_stream_record,
     unwrap_stream_record,
     wrap_stream_record,
     wrap_stream_record_batch,
@@ -61,7 +61,7 @@ def execute_simple_backend(stream: Stream):
                 if isinstance(batch, StreamSentinel):
                     yield batch
                     continue
-                if batch and is_stream_record(batch[0]):
+                if batch and isinstance(batch[0], StreamRecord):
                     pending = [item for item in batch if item.error is None]
                     if not pending:
                         yield batch
@@ -76,7 +76,7 @@ def execute_simple_backend(stream: Stream):
                             [unwrap_stream_record(item) for item in pending]
                         )
                     except BaseException as exc:  # noqa: BLE001
-                        if batch and is_stream_record(batch[0]):
+                        if batch and isinstance(batch[0], StreamRecord):
                             yield [
                                 item
                                 if item.error is not None
