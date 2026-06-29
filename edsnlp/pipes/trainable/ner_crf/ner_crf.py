@@ -552,7 +552,10 @@ class TrainableNerCrf(TorchComponent[NERBatchOutput, NERBatchInput], BaseNERComp
 
             # tags = scores.argmax(-1).masked_fill(~mask.unsqueeze(-1), 0)
         if loss is not None and loss.item() > 100000:
-            warnings.warn("The loss is very high, this is likely a tag encoding issue.", stacklevel=2)
+            warnings.warn(
+                "The loss is very high, this is likely a tag encoding issue.",
+                stacklevel=2,
+            )
         return {
             "loss": loss,
             "tags": tags,

@@ -288,7 +288,10 @@ def _compute_importances(study, n=10):
             if "zero total variance" in str(e) or "only a single trial" in str(
                 e
             ):  # pragma: no cover
-                warnings.warn("Zero total variance : skipping importance computation.", stacklevel=2)
+                warnings.warn(
+                    "Zero total variance : skipping importance computation.",
+                    stacklevel=2,
+                )
                 continue
             raise
         for feature, importance in importance_scores.items():

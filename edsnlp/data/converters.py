@@ -437,7 +437,10 @@ class ConllDict2DocConverter:
                 elif key == "DEPREL":
                     word.dep_ = value
                 else:
-                    warnings.warn(f"Unused key {key} in CoNLL dict, ignoring it.", stacklevel=2)
+                    warnings.warn(
+                        f"Unused key {key} in CoNLL dict, ignoring it.",
+                        stacklevel=2,
+                    )
 
         return doc
 
